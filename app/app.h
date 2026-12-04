@@ -25,5 +25,6 @@ void app_demo_t3_init(uint32_t burst_period_us, uint8_t use_counting);
 void app_demo_t4_init(uint8_t use_mutex);
 void app_demo_t5_init(uint8_t use_mutex);
 void app_demo_t6_init(void);
+void app_bench_sem_cycles(uint32_t iterations);
 
 #endif /* APP_H */
