@@ -2,12 +2,14 @@
 #include "stm32f1xx_hal.h"
 #include <stddef.h>
 
+#define BTN_DEBOUNCE_MS  150u
+
 UART_HandleTypeDef huart1;
 ADC_HandleTypeDef  hadc1;
 TIM_HandleTypeDef  htim2;
 
-static port_isr_cb_t s_timer_cb  = NULL;
-static port_isr_cb_t s_btn_cb[2] = { NULL, NULL };
+static volatile port_isr_cb_t s_timer_cb  = NULL;
+static volatile port_isr_cb_t s_btn_cb[2] = { NULL, NULL };
 
 /* 1. Cau hinh Clock 72 MHz tu HSE 8 MHz */
 static void SystemClock_Config(void) {
@@ -142,9 +144,11 @@ static uint16_t led_to_pin(port_led_t led) {
 void port_init(void) {
     HAL_Init();
     HAL_NVIC_SetPriorityGrouping(NVIC_PRIORITYGROUP_4);
-    HAL_NVIC_SetPriority(SysTick_IRQn, 3, 0);
 
     SystemClock_Config();
+    /* Dat uu tien SysTick sau SystemClock_Config de khong bi HAL_RCC_ClockConfig ghi de */
+    HAL_NVIC_SetPriority(SysTick_IRQn, 3, 0);
+
     MX_GPIO_Init();
     MX_USART1_Init();
     MX_ADC1_Init();
@@ -159,10 +163,12 @@ void port_init(void) {
 uint32_t port_enter_critical(void) {
     uint32_t primask = __get_PRIMASK();
     __disable_irq();
+    __asm volatile ("" ::: "memory");
     return primask;
 }
 
 void port_exit_critical(uint32_t primask) {
+    __asm volatile ("" ::: "memory");
     __set_PRIMASK(primask);
 }
 
@@ -196,7 +202,9 @@ uint16_t port_adc_read(void) {
 }
 
 void port_sample_timer_start(uint32_t period_us) {
-    if (period_us == 0) period_us = 1;
+    if (period_us < 2u) {
+        period_us = 2u;
+    }
 
     HAL_TIM_Base_Stop_IT(&htim2);
 
@@ -204,8 +212,14 @@ void port_sample_timer_start(uint32_t period_us) {
     uint32_t div = (period_us + 65534u) / 65535u;
     uint32_t psc = 72u * div;
     uint32_t arr = period_us / div;
-    if (psc > 65536u) psc = 65536u;
-    if (arr == 0u) arr = 1u;
+    if (psc > 65536u) {
+        psc = 65536u;
+    }
+    if (arr < 2u) {
+        arr = 2u;
+    } else if (arr > 65536u) {
+        arr = 65536u;
+    }
 
     htim2.Init.Prescaler = psc - 1u;
     htim2.Init.Period    = arr - 1u;
@@ -221,12 +235,16 @@ void port_sample_timer_stop(void) {
 }
 
 void port_register_timer_cb(port_isr_cb_t cb) {
+    uint32_t pm = port_enter_critical();
     s_timer_cb = cb;
+    port_exit_critical(pm);
 }
 
 void port_register_btn_cb(port_btn_t btn, port_isr_cb_t cb) {
     if (btn == PORT_BTN_START || btn == PORT_BTN_FLUSH) {
+        uint32_t pm = port_enter_critical();
         s_btn_cb[btn] = cb;
+        port_exit_critical(pm);
     }
 }
 
@@ -249,15 +267,33 @@ void EXTI1_IRQHandler(void) {
 }
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
-    if (htim->Instance == TIM2 && s_timer_cb != NULL) {
-        s_timer_cb();
+    if (htim->Instance == TIM2) {
+        port_isr_cb_t cb = s_timer_cb;
+        if (cb != NULL) {
+            cb();
+        }
     }
 }
 
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
-    if (GPIO_Pin == GPIO_PIN_0 && s_btn_cb[PORT_BTN_START] != NULL) {
-        s_btn_cb[PORT_BTN_START]();
-    } else if (GPIO_Pin == GPIO_PIN_1 && s_btn_cb[PORT_BTN_FLUSH] != NULL) {
-        s_btn_cb[PORT_BTN_FLUSH]();
+    static uint32_t last_tick[2] = { 0u, 0u };
+    uint32_t now = HAL_GetTick();
+
+    if (GPIO_Pin == GPIO_PIN_0) {
+        if ((uint32_t)(now - last_tick[PORT_BTN_START]) >= BTN_DEBOUNCE_MS) {
+            last_tick[PORT_BTN_START] = now;
+            port_isr_cb_t cb = s_btn_cb[PORT_BTN_START];
+            if (cb != NULL) {
+                cb();
+            }
+        }
+    } else if (GPIO_Pin == GPIO_PIN_1) {
+        if ((uint32_t)(now - last_tick[PORT_BTN_FLUSH]) >= BTN_DEBOUNCE_MS) {
+            last_tick[PORT_BTN_FLUSH] = now;
+            port_isr_cb_t cb = s_btn_cb[PORT_BTN_FLUSH];
+            if (cb != NULL) {
+                cb();
+            }
+        }
     }
 }
