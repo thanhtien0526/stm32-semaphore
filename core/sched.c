@@ -7,8 +7,8 @@ static uint8_t  g_task_count = 0u;
 static uint8_t  g_rr_cursor  = 0u;
 static task_t  *g_current    = NULL;
 
-static uint32_t g_idle_cycles  = 0u;
-static uint32_t g_total_cycles = 0u;
+static uint64_t g_idle_cycles  = 0u;
+static uint64_t g_total_cycles = 0u;
 
 void sched_init(void) {
     uint32_t pm = port_enter_critical();
@@ -21,11 +21,16 @@ void sched_init(void) {
 }
 
 int sched_add_task(task_t *task, uint8_t id, uint8_t priority, task_entry_t entry) {
-    if (task == NULL || entry == NULL || g_task_count >= SCHED_MAX_TASKS) {
+    if (task == NULL || entry == NULL) {
         return -1;
     }
 
     uint32_t pm = port_enter_critical();
+    if (g_task_count >= SCHED_MAX_TASKS) {
+        port_exit_critical(pm);
+        return -1;
+    }
+
     task->id          = id;
     task->priority    = priority;
     task->state       = TASK_READY;
@@ -63,7 +68,7 @@ void sched_run_once(void) {
     uint8_t best_idx = 0u;
 
     for (uint8_t offset = 0u; offset < g_task_count; offset++) {
-        uint8_t idx = (uint8_t)((g_rr_cursor + 1u + offset) % g_task_count);
+        uint8_t idx = (uint8_t)((g_rr_cursor + offset) % g_task_count);
         task_t *t = g_tasks[idx];
         if (t->state == TASK_READY) {
             if (best == NULL || t->priority < best->priority) {
@@ -76,7 +81,7 @@ void sched_run_once(void) {
     if (best != NULL) {
         best->state = TASK_RUNNING;
         g_current   = best;
-        g_rr_cursor = best_idx;
+        g_rr_cursor = (uint8_t)((best_idx + 1u) % g_task_count);
     }
     port_exit_critical(pm);
 
@@ -93,16 +98,29 @@ void sched_run_once(void) {
         port_exit_critical(pm);
     }
 
-    /* 4. Cap nhat thong ke chu ky de tinh tai CPU */
+    /* 4. Cap nhat thong ke chu ky 64-bit trong vung gang */
     uint32_t dt = port_cycles_get() - t_start;
+    pm = port_enter_critical();
     g_total_cycles += dt;
     if (best == NULL) {
         g_idle_cycles += dt;
     }
+    port_exit_critical(pm);
 }
 
-uint32_t sched_get_idle_cycles(void)  { return g_idle_cycles; }
-uint32_t sched_get_total_cycles(void) { return g_total_cycles; }
+uint64_t sched_get_idle_cycles(void) {
+    uint32_t pm = port_enter_critical();
+    uint64_t v  = g_idle_cycles;
+    port_exit_critical(pm);
+    return v;
+}
+
+uint64_t sched_get_total_cycles(void) {
+    uint32_t pm = port_enter_critical();
+    uint64_t v  = g_total_cycles;
+    port_exit_critical(pm);
+    return v;
+}
 
 void sched_reset_stats(void) {
     uint32_t pm = port_enter_critical();
