@@ -141,6 +141,10 @@ sem_status_t sem_acquire(sem_t *sem, uint32_t timeout_ms) {
     }
 
     if (sem->type == SEM_MUTEX) {
+        if (cur == NULL) {
+            port_exit_critical(pm);
+            return SEM_ERR_PARAM;
+        }
         if (sem->owner == NULL) {
             sem->count      = 0u;
             sem->owner      = cur;
@@ -148,11 +152,13 @@ sem_status_t sem_acquire(sem_t *sem, uint32_t timeout_ms) {
             port_exit_critical(pm);
             return SEM_OK;
         }
-        if (cur != NULL && sem->owner == cur) {
+        if (sem->owner == cur) {
             /* Khoa de quy (recursive mutex) */
-            if (sem->lock_count < 255u) {
-                sem->lock_count++;
+            if (sem->lock_count == 255u) {
+                port_exit_critical(pm);
+                return SEM_ERR_FULL;
             }
+            sem->lock_count++;
             port_exit_critical(pm);
             return SEM_OK;
         }
@@ -250,7 +256,8 @@ static sem_status_t sem_release_internal(sem_t *sem, uint8_t from_isr) {
     if (sem->type == SEM_BINARY) {
         sem->count = 1u;
     } else {
-        if (sem->max_count > 0u && sem->count >= sem->max_count) {
+        if ((sem->max_count > 0u && sem->count >= sem->max_count) ||
+            sem->count == 0xFFFFu) {
             port_exit_critical(pm);
             return SEM_ERR_FULL;
         }
@@ -346,13 +353,15 @@ void sem_show_blocked(const sem_t *sem) {
     uint8_t ids[SCHED_MAX_TASKS];
     uint8_t n = 0u;
     uint8_t sem_id = 0u;
+    uint8_t active = 0u;
     uint16_t cnt = 0u;
 
     /* Sao chep nhanh danh sach ID trong vung gang, in UART ben ngoai */
     uint32_t pm = port_enter_critical();
-    if (sem->active) {
-        sem_id = sem->id;
-        cnt    = sem->count;
+    sem_id = sem->id;
+    active = sem->active;
+    if (active) {
+        cnt = sem->count;
         for (const task_t *p = sem->wait_head; p != NULL && n < SCHED_MAX_TASKS; p = p->next_wait) {
             ids[n++] = p->id;
         }
@@ -360,14 +369,45 @@ void sem_show_blocked(const sem_t *sem) {
     port_exit_critical(pm);
 
     char buf[96];
+    if (!active) {
+        int len = snprintf(buf, sizeof(buf), "[SEM#%u DELETED]\r\n", sem_id);
+        if (len > 0) {
+            if (len >= (int)sizeof(buf)) {
+                len = (int)sizeof(buf) - 1;
+            }
+            port_uart_send((const uint8_t *)buf, (uint16_t)len);
+        }
+        return;
+    }
+
     int len = snprintf(buf, sizeof(buf), "[SEM#%u cnt=%u] blocked(%u):", sem_id, cnt, n);
+    if (len < 0) {
+        return;
+    }
+    if (len >= (int)sizeof(buf)) {
+        len = (int)sizeof(buf) - 1;
+    }
+
     for (uint8_t i = 0u; i < n && len < (int)sizeof(buf) - 6; i++) {
-        len += snprintf(buf + len, sizeof(buf) - (size_t)len, " T%u", ids[i]);
+        int added = snprintf(buf + len, sizeof(buf) - (size_t)len, " T%u", ids[i]);
+        if (added > 0) {
+            len += added;
+            if (len >= (int)sizeof(buf)) {
+                len = (int)sizeof(buf) - 1;
+                break;
+            }
+        }
     }
+
     if (len < (int)sizeof(buf) - 3) {
-        len += snprintf(buf + len, sizeof(buf) - (size_t)len, "\r\n");
+        int added = snprintf(buf + len, sizeof(buf) - (size_t)len, "\r\n");
+        if (added > 0) {
+            len += added;
+            if (len >= (int)sizeof(buf)) {
+                len = (int)sizeof(buf) - 1;
+            }
+        }
     }
-    if (len > 0) {
-        port_uart_send((const uint8_t *)buf, (uint16_t)len);
-    }
+
+    port_uart_send((const uint8_t *)buf, (uint16_t)len);
 }
