@@ -7,6 +7,27 @@
 #define DL_AVG_WINDOW     4u
 #define DL_SAMPLE_MAX_CNT 32u
 
+static volatile uint8_t s_dl_running   = 1u;
+static uint32_t         s_dl_period_us = 100000u;
+
+/* Callback ngat nut PA0: dao trang thai chay/dung TIM2 (khong goi UART trong ISR) */
+static void dl_on_btn_start_isr(void) {
+    s_dl_running ^= 1u;
+    if (s_dl_running) {
+        port_sample_timer_start(s_dl_period_us);
+        port_led_set(PORT_LED_1, 1u); /* PB13 sang: dang lay mau */
+    } else {
+        port_sample_timer_stop();
+        port_led_set(PORT_LED_1, 0u); /* PB13 tat: dang tam dung */
+    }
+}
+
+static volatile uint8_t s_dl_flush_req = 0u;
+
+/* Callback ngat nut PA1: chi bat co, KHONG goi UART trong ISR */
+static void dl_on_btn_flush_isr(void) {
+    s_dl_flush_req = 1u;
+}
 static sem_t  g_sem_sample;
 static sem_t  g_sem_full;
 static sem_t  g_mutex_uart;
@@ -135,20 +156,31 @@ static void task_log_entry(task_t *self) {
                 (unsigned long)g_last_latency
             );
             if (len > 0) {
-                port_uart_send((const uint8_t *)buf, (uint16_t)len);
-            }
-            port_led_toggle(PORT_LED_1);
+                    port_uart_send((const uint8_t *)buf, (uint16_t)len);
+                }
+                port_led_toggle(PORT_LED_1);
 
-            if (g_use_mutex) {
-                (void)sem_release(&g_mutex_uart);
-            }
-        }
-        self->step = 0u;
-        break;
+                /* Xu ly xa bo dem khi bam nut PA1 (van dang giu g_mutex_uart) */
+                uint8_t do_flush = 0u;
+                uint32_t pm = port_enter_critical();
+                if (s_dl_flush_req) {
+                    s_dl_flush_req = 0u;
+                    do_flush = 1u;
+                }
+                port_exit_critical(pm);
 
-    default:
-        self->step = 0u;
-        break;
+                if (do_flush) {
+                    port_led_toggle(PORT_LED_2);
+                    const char msg[] = "[FLUSH] Buffer flushed by PA1\r\n";
+                    port_uart_send((const uint8_t *)msg, (uint16_t)(sizeof(msg) - 1u));
+                }
+
+                if (g_use_mutex) {
+                    (void)sem_release(&g_mutex_uart);
+                }
+            }
+            self->step = 0u;
+            break;
     }
 }
 
@@ -179,6 +211,12 @@ void app_datalogger_init(uint32_t sample_period_us,
 
     port_register_timer_cb(dl_timer_isr);
     port_sample_timer_start(sample_period_us);
+    s_dl_period_us = sample_period_us;
+    s_dl_running   = 1u;
+    port_led_set(PORT_LED_1, 1u);
+    port_register_btn_cb(PORT_BTN_START, dl_on_btn_start_isr);
+    s_dl_flush_req = 0u;
+    port_register_btn_cb(PORT_BTN_FLUSH, dl_on_btn_flush_isr);
 }
 
 uint32_t app_datalogger_get_isr_count(void)           { return g_isr_count; }
